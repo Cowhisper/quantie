@@ -25,6 +25,7 @@ PyTorch Dataset: 从 data_preprocess.py 的输出构建 (输入窗口, 预测日
 """
 import json
 import os
+import sqlite3
 
 import numpy as np
 import pandas as pd
@@ -79,6 +80,16 @@ def load_stocks(data_dir):
                     .to_numpy().astype("datetime64[D]").astype(np.int64))
         stocks[ticker] = (x, sector, ret, dates, ord_days)
     return meta, stocks
+
+
+def load_names(db_path):
+    """股票名称用于展示; db 不存在或名称为历史脏数据 ('1') 时回退为代码"""
+    if not db_path or not os.path.exists(db_path):
+        return {}
+    conn = sqlite3.connect(db_path)
+    names = dict(conn.execute("SELECT ticker, name FROM stock_meta"))
+    conn.close()
+    return {t: n for t, n in names.items() if n and n != "1"}
 
 
 class StockDataset(Dataset):

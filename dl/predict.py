@@ -12,26 +12,15 @@
 """
 import argparse
 import os
-import sqlite3
 import time
 
 import numpy as np
 import pandas as pd
 import torch
 
-from data import CLS_NAMES, N_CONT, RET_CLIP, load_stocks, window_features
+from data import CLS_NAMES, N_CONT, RET_CLIP, load_names, load_stocks, window_features
 from log_util import fmt_eta, setup_logger
 from net import load_model
-
-
-def load_names(db_path):
-    """股票名称用于展示; db 不存在或名称为历史脏数据 ('1') 时回退为代码"""
-    if not db_path or not os.path.exists(db_path):
-        return {}
-    conn = sqlite3.connect(db_path)
-    names = dict(conn.execute("SELECT ticker, name FROM stock_meta"))
-    conn.close()
-    return {t: n for t, n in names.items() if n and n != "1"}
 
 
 @torch.no_grad()

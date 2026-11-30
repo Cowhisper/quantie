@@ -57,4 +57,5 @@
   |-train.py (训练脚本, 日志写入 dl/checkpoints/train.log)
   |-eval.py (评估脚本, 输出所有标签类别的 precision/recall, 日志写入 eval.log)
   |-predict.py (预测脚本, 以最近 seq_len 日行情预测下一交易日涨跌标签, 输出 CSV，包含涨跌幅，预测标签，以及各个标签的预测概率)
+  |-vis.py (数据可视化页面, 按标签/时间/股票代码筛选样本, 表格 + T 日 K 线检查原始数据; 加载 --ckpt 后展示预测标签/预测涨跌幅/各类标签预测概率(堆叠彩条), 可按 预测-GT/对错 筛选, 并有 GT×预测 混淆矩阵 (点击单元格筛选该组合), python dl/vis.py 后访问 http://127.0.0.1:5002)
 ```
