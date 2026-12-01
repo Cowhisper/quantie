@@ -1,0 +1,22 @@
+# quantie 依赖（Python >= 3.10，开发环境为 3.13）
+# 数据下载 / 行情
+baostock==0.9.3
+pandas==3.0.3
+numpy==2.5.0
+
+# 配置框架（策略/条件注册与 yaml/json/toml 配置加载）
+yacrs==0.1.0
+pyyaml==6.0.3
+toml==0.10.2
+
+# 回测报告 Web 服务（lib/server.py）与 dl 数据检查页（dl/vis.py）
+flask==3.1.3
+
+# 企业微信账户报告图片渲染（lib/report_img.py）
+pillow==12.2.0
+
+# 成交交易 Excel 导出（lib/engine.py export_trades_xlsx）
+openpyxl==3.1.5
+
+# 深度学习模块（dl/ 训练/评估/预测与 dl 策略；不用 dl 可不装）
+torch==2.12.1
