@@ -102,6 +102,28 @@ def _meta_set(conn: sqlite3.Connection, key: str, value) -> None:
                  (key, str(value)))
 
 
+def get_account_meta(account_db: str, key: str,
+                     default: Optional[str] = None) -> Optional[str]:
+    """读账户库 meta（库不存在返回 default）。供 daily 任务读取 last_push
+    （上次推送的信号日）等跨任务状态。"""
+    if not os.path.exists(account_db):
+        return default
+    conn = init_account_db(account_db)
+    value = _meta_get(conn, key, default)
+    conn.close()
+    return value
+
+
+def set_account_meta(account_db: str, key: str, value) -> None:
+    """写账户库 meta。daily 任务推送成功后记录 last_push，使「本周期卖出」
+    口径为自上次推送以来（而非本次补账以来），手动 forecast 等不推送的
+    同步不会把卖出漏出推送窗口。"""
+    conn = init_account_db(account_db)
+    _meta_set(conn, key, value)
+    conn.commit()
+    conn.close()
+
+
 # ----------------------------------------------------------------------
 # 行情读取（按股票全历史，含指标预热；持仓股数很少，代价可忽略）
 # ----------------------------------------------------------------------
@@ -390,13 +412,17 @@ def sync_account(market_db: str, strategies: Dict[str, BaseStrategy],
                  signal_date: str, output_dir: str = "forecast",
                  account_db: str = DEFAULT_ACCOUNT_DB,
                  initial_capital: float = DEFAULT_INITIAL_CAPITAL,
-                 max_positions: int = DEFAULT_MAX_POSITIONS) -> dict:
+                 max_positions: int = DEFAULT_MAX_POSITIONS,
+                 sold_since: Optional[str] = None) -> dict:
     """把账户补账到信号日并返回报告（结构见 build_report）。
 
     strategies = {策略短名: 策略实例}（与本次扫描同一批实例，保证参数/条件一致）。
     首次同步不回溯历史：只处理信号日当天（仍会执行信号日的挂单，即昨日
     预测）；其后每天增量推进。跳过报告里可看到被取消的挂单及原因。
-    """
+    sold_since 为报告「本周期卖出」的起始日（含）：daily 任务传入自上次
+    推送以来的日期，保证不推送的同步（手动 forecast 等）处理掉的卖出仍会
+    出现在下次推送里；缺省取本次补账的首个交易日（无补账时按 as_of 前
+    7 天）。"""
     initial_capital = float(initial_capital)
     max_positions = int(max_positions)
     conn = init_account_db(account_db)
@@ -415,6 +441,7 @@ def sync_account(market_db: str, strategies: Dict[str, BaseStrategy],
         print(f">>> 模拟账户同步：{account_db} 已是最新"
               f"（上次同步 {last_sync}，信号日 {signal_date}），无需补账")
         return build_report(account_db, market_db, signal_date,
+                            sold_since=sold_since,
                             initial_capital=initial_capital)
 
     print(f">>> 模拟账户同步（{account_db}，本金 "
@@ -441,7 +468,8 @@ def sync_account(market_db: str, strategies: Dict[str, BaseStrategy],
           f"{last_snap['total_pnl']:+,.2f}（{last_snap['total_return_pct'] * 100:+.2f}%）")
 
     report = build_report(account_db, market_db, signal_date,
-                          sold_since=days[0], initial_capital=initial_capital)
+                          sold_since=sold_since or days[0],
+                          initial_capital=initial_capital)
     report["filled"] = filled
     report["sold_ops"] = sold
     return report

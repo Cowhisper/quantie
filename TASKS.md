@@ -10,7 +10,9 @@
    - 使用 `quantie.py forecast` 预测当天开市后需要买入的股票
    - 使用企业微信推送，webhook 消息推送链接 `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=8c9ca1ca-3f20-489c-969b-e60bfdf239cf`
    - 推送为两条消息：
-     1. 文字（markdown）：买入清单，格式如下
+     1. 文字（markdown）：操作清单（本周期卖出在前、买入在后；卖出 =
+        模拟账户自上次推送以来执行的卖出，与图片「本周期卖出」同口径），
+        格式如下
      2. 图片（image）：持仓明细 + 本周期卖出 + 模拟账户概览的表格图片
         （企业微信 markdown 不支持表格，由 lib/report_img.py 渲染成 PNG
         后发送；PIL/字体不可用时退回纯文本 markdown）
@@ -18,7 +20,8 @@
 ```
 # <date> 股票买入卖出操作
 股票\t股票代码\t操作
-xxx\tsh.xxxxx\t买入
+xxx\tsh.xxxxx\t卖出
+yyy\tsh.yyyyy\t买入
 ```
    - 图片表格列（与 engine server 模式交易明细同列）：
 ```
@@ -48,6 +51,6 @@ xxx\tsh.xxxxx\t买入
    与每日任务共用同一套扫描逻辑（`lib/forecast.run_scan`），产出同样的 CSV。
 
 注：卖出记录与账户概览来自本地模拟账户（`lib/paper_account.py`，本金 10 万，
-`paper_account.db`），按真实行情撮合昨日预测挂单、由策略信号触发卖出；无买入
-信号时操作表推送「（今日无买入信号）」。买入日为周末（周六/周日）休市时
-自动跳过推送，周末的定时任务只更新数据、不发消息。
+`paper_account.db`），按真实行情撮合昨日预测挂单、由策略信号触发卖出；无任何
+买入卖出操作时操作表推送「（今日无买入卖出操作）」。买入日为周末（周六/周日）
+休市时自动跳过推送，周末的定时任务只更新数据、不发消息。

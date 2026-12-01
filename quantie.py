@@ -93,6 +93,10 @@ def _apply_overrides(options) -> None:
                 v = eval(dtype)(v)  # noqa: S307 与 yacrs 一致的类型声明语法
             except Exception:
                 raise SystemExit(f"无法把 {v!r} 转换为 {dtype}")
+        elif v.startswith("[") and v.endswith("]"):
+            # 列表覆盖（如 strategies=[dl,ma]）：yacrs set 会把字符串按字符拆开，
+            # 这里先解析成真正的 list
+            v = [s.strip() for s in v[1:-1].split(",") if s.strip()]
         _C.set(k, v)
 
 

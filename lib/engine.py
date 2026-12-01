@@ -43,6 +43,7 @@ STRATEGY_REGISTRY: Dict[str, str] = {
     "rsi2": "ConnorsRSI2ReversionStrategy",
     "jlaw": "JLawMultipleEdgeStrategy",
     "gianluca": "GianlucaAsianBoxStrategy",
+    "dl": "DlPredictStrategy",
 }
 
 CONDITION_NAMES = (

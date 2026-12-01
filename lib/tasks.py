@@ -15,15 +15,18 @@ from datetime import datetime, timedelta
 
 import pandas as pd
 
-from lib.download import (DATE_FMT, DEFAULT_DB, DEFAULT_START, _as_bool,
-                          get_stock_status, plan_range, resolve_pool,
-                          run_download)
+from lib.download import (DATE_FMT, DEFAULT_DB, DEFAULT_NET_TIMEOUT,
+                          DEFAULT_START, _as_bool, get_stock_status,
+                          plan_range, resolve_pool, run_download,
+                          set_net_timeout)
 from lib.engine import (Engine, build_strategies, export_trades_xlsx,
                         generate_report, load_data)
 from lib.forecast import (_explain_zero_picks, run_scan, write_forecast_csv)
 from lib.notify import DEFAULT_WEBHOOK, send_markdown, send_report_image
 from lib.paper_account import (DEFAULT_ACCOUNT_DB, DEFAULT_INITIAL_CAPITAL,
-                               build_report, report_markdown, sync_account)
+                               build_report, get_account_meta,
+                               report_markdown, set_account_meta,
+                               sync_account)
 from lib.report_img import render_report_image
 
 
@@ -33,9 +36,10 @@ from lib.report_img import render_report_image
 
 def download_task(db=DEFAULT_DB, start=DEFAULT_START, end=None,
                   all=False, full_refresh=False, dry_run=False, sleep=0.0,
-                  stocks=None) -> None:
+                  stocks=None, net_timeout=DEFAULT_NET_TIMEOUT) -> None:
     """数据下载入口（配置段 download）。每日增量更新只需直接运行
-    （end 默认为昨天），已下载到库的数据自动跳过。"""
+    （end 默认为昨天），已下载到库的数据自动跳过。net_timeout 为
+    baostock 网络读取超时秒数（<=0 不超时），防止对端挂死整个任务。"""
     all, full_refresh, dry_run = (_as_bool(all), _as_bool(full_refresh),
                                   _as_bool(dry_run))
     end = end or (datetime.now() - timedelta(days=1)).strftime(DATE_FMT)
@@ -54,6 +58,7 @@ def download_task(db=DEFAULT_DB, start=DEFAULT_START, end=None,
     # 解析股票池：全 A 股需联网取代码表，其余直接来自配置/默认值
     import baostock as bs
     if all or not dry_run:
+        set_net_timeout(net_timeout)  # 须在 login 前设置才作用于其连接
         lg = bs.login()
         if lg.error_code != "0":
             raise SystemExit(f"Baostock 登录失败: {lg.error_msg}")
@@ -80,7 +85,8 @@ def download_task(db=DEFAULT_DB, start=DEFAULT_START, end=None,
 
     stats = run_download(db=db, start=start, end=end, all=all,
                          full_refresh=full_refresh, sleep=float(sleep),
-                         stocks=stocks, bs=bs, pool=pool)
+                         stocks=stocks, bs=bs, pool=pool,
+                         net_timeout=float(net_timeout))
     bs.logout()
 
     print()
@@ -156,7 +162,8 @@ def forecast_task(db=DEFAULT_DB, download=True, start=DEFAULT_START, end=None,
                   output_dir="forecast", date=None, max_positions=10,
                   paper=True, paper_db=DEFAULT_ACCOUNT_DB,
                   paper_capital=DEFAULT_INITIAL_CAPITAL,
-                  paper_max_positions=10) -> None:
+                  paper_max_positions=10,
+                  net_timeout=DEFAULT_NET_TIMEOUT) -> None:
     """明日买入预测入口（配置段 forecast）。
     db/start/end/all/full_refresh/sleep/stocks 为增量下载参数（语义与
     download 一致；end 默认为今天，盘后运行可取到当日行情）；warmup 为
@@ -193,7 +200,7 @@ def forecast_task(db=DEFAULT_DB, download=True, start=DEFAULT_START, end=None,
         print(">>> 第 1 步：增量更新行情数据")
         stats = run_download(db=db, start=start, end=end, all=all,
                              full_refresh=full_refresh, sleep=sleep,
-                             stocks=stocks)
+                             stocks=stocks, net_timeout=float(net_timeout))
         print(f"    下载完成: 新增 {stats['rows']} 条 | "
               f"✅{stats['success']} ⏭️{stats['skip']} ❌{stats['fail']}")
     else:
@@ -242,14 +249,23 @@ def forecast_task(db=DEFAULT_DB, download=True, start=DEFAULT_START, end=None,
 
 def build_ops_message(entry_date: str, rows) -> str:
     """按 TASKS.md 格式组装企业微信 markdown 消息。
-    rows = [(股票名称, 股票代码, 操作), ...]（操作如 买入/卖出）。"""
+    rows = [(股票名称, 股票代码, 操作), ...]（操作如 买入/卖出，卖出在前）。"""
     lines = [f"# {entry_date} 股票买入卖出操作", "",
              "股票\t股票代码\t操作"]
     if rows:
         lines += [f"{name}\t{ticker}\t{action}" for name, ticker, action in rows]
     else:
-        lines.append("（今日无买入信号）")
+        lines.append("（今日无买入卖出操作）")
     return "\n".join(lines)
+
+
+def _sell_ops(report) -> list:
+    """账户报告中的本周期卖出 → 操作表行 [(名称, 代码, "卖出"), ...]。
+    与图片消息「本周期卖出」同一份数据（自上次推送以来账户执行的卖出），
+    让文字消息的操作表同时覆盖买入与卖出。"""
+    if not report:
+        return []
+    return [(h["name"], h["ticker"], "卖出") for h in report["sold"]]
 
 
 def is_weekend(date_str: str) -> bool:
@@ -281,8 +297,26 @@ def load_latest_picks(output_dir: str):
     return latest, rows
 
 
+def _acquire_daily_lock():
+    """daily 任务防重入锁（flock）：另一实例在跑（含网络卡死）时本次直接
+    退出，避免 cron 定时实例与残留实例并发写行情库/账户库、重复推送。
+    锁随进程死亡由内核自动释放，无残留锁文件问题。"""
+    import fcntl
+    fd = os.open(os.path.join(tempfile.gettempdir(), "quantie_daily.lock"),
+                 os.O_CREAT | os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        raise SystemExit("另一个 daily 任务正在运行（锁被持有），本次退出；"
+                         "若为卡死残留进程请先 kill")
+    os.write(fd, f"pid={os.getpid()}\n".encode())
+    return fd
+
+
 def daily_task(mode="full", push=True, webhook=DEFAULT_WEBHOOK, max_retries=5,
-               retry_sleep=30, db=DEFAULT_DB, start=DEFAULT_START, end=None,
+               retry_sleep=30, net_timeout=DEFAULT_NET_TIMEOUT,
+               db=DEFAULT_DB, start=DEFAULT_START, end=None,
                all=False, full_refresh=False, sleep=0.0, stocks=None,
                warmup=120, strategies=None, conditions=None,
                output_dir="forecast", date=None, max_positions=10,
@@ -299,107 +333,130 @@ def daily_task(mode="full", push=True, webhook=DEFAULT_WEBHOOK, max_retries=5,
     paper* 为本地模拟账户参数（本金默认 10 万，同步持仓/成交记录，推送
     消息附上持仓明细与账户概览；paper=false 可关闭）；push=跑完后是否
     推送；webhook=企业微信机器人地址；max_retries/retry_sleep=下载失败
-    重试次数与间隔秒数（0=不限次数重试）。"""
-    mode = str(mode).lower()
-    if mode not in ("full", "push"):
-        raise SystemExit(f"daily.mode 只能是 full 或 push，got {mode}")
-    push = _as_bool(push)
-    paper = _as_bool(paper)
-    max_retries = int(max_retries)
-    retry_sleep = float(retry_sleep)
-    paper_capital = float(paper_capital)
-    paper_max_positions = int(paper_max_positions)
+    重试次数与间隔秒数（0=不限次数重试）；net_timeout=baostock 网络读取
+    超时秒数（<=0 不超时），防止对端挂死整夜。整个任务持有防重入锁，
+    另一实例在跑时本次直接退出。"""
+    lock_fd = _acquire_daily_lock()
+    try:
+        mode = str(mode).lower()
+        if mode not in ("full", "push"):
+            raise SystemExit(f"daily.mode 只能是 full 或 push，got {mode}")
+        push = _as_bool(push)
+        paper = _as_bool(paper)
+        max_retries = int(max_retries)
+        retry_sleep = float(retry_sleep)
+        paper_capital = float(paper_capital)
+        paper_max_positions = int(paper_max_positions)
 
-    sep = "=" * 60
-    print(sep)
-    print(f"每日任务（mode={mode}）")
-    print(sep)
-    print()
-
-    if mode == "push":
-        # 手动触发：直接推送 output_dir 中最新买入日的预测结果
-        entry_date, rows = load_latest_picks(output_dir)
-        print(f">>> 手动推送：{output_dir} 中买入日 {entry_date} 的预测结果"
-              f"（{len(rows)} 条买入）")
-        report = build_report(paper_db, db) if paper else None
-        if paper and not report:
-            print(f"    （账户库 {paper_db} 暂无记录，本次消息不含账户信息）")
-    else:
-        # 第 1 步：增量更新行情数据，失败重试至全部成功（TASKS.md 要求）
-        end = end or datetime.now().strftime(DATE_FMT)
-        attempt = 0
-        while True:
-            attempt += 1
-            print(f">>> 第 1 步：增量更新行情数据（第 {attempt} 轮）")
-            stats = run_download(db=db, start=start, end=end,
-                                 all=_as_bool(all),
-                                 full_refresh=_as_bool(full_refresh),
-                                 sleep=float(sleep), stocks=stocks)
-            print(f"    下载完成: 新增 {stats['rows']} 条 | "
-                  f"✅{stats['success']} ⏭️{stats['skip']} ❌{stats['fail']}")
-            if stats["fail"] == 0:
-                break
-            if max_retries > 0 and attempt >= max_retries:
-                raise SystemExit(
-                    f"重试 {attempt} 轮后仍有 {stats['fail']} 只股票下载失败，"
-                    f"中止每日任务（避免基于不完整的数据产出信号）")
-            print(f"    {stats['fail']} 只下载失败，{retry_sleep:g}s 后重试...")
-            time.sleep(retry_sleep)
+        sep = "=" * 60
+        print(sep)
+        print(f"每日任务（mode={mode}）")
+        print(sep)
         print()
 
-        # 第 2 步：策略扫描（与 forecast 同一 run_scan，口径一致）
-        signal_date, entry_date, results, stock_data = run_scan(
-            db=db, warmup=warmup, strategies=strategies, conditions=conditions,
-            date=date, max_positions=max_positions)
-        signal_ts = pd.Timestamp(signal_date)
-        print(f">>> 第 2 步：策略扫描（信号日 {signal_date} -> 买入日 "
-              f"{entry_date}）")
-        rows = []
-        for short_name, strategy, picks in results:
-            if not picks:
-                _explain_zero_picks(strategy, stock_data, signal_ts)
-            path = write_forecast_csv(picks, os.path.join(
-                output_dir, f"{entry_date}-{short_name}.csv"), signal_date)
-            print(f"[{strategy.name}] {len(picks)} 只 -> {path}")
-            for t in picks:
-                print(f"    {t.ticker} {t.name}  {int(t.buy_amount)} 股"
-                      f"  @参考 {t.buy_price:.2f}  评分 {t.score:.3f}")
-                rows.append((t.name, t.ticker, "买入"))
-        print()
-
-        # 第 3 步：本地模拟账户同步（执行昨日挂单、检查持仓卖出、盯市快照）
-        report = None
-        if paper:
-            strategies_map = {short: strategy for short, strategy, _ in results}
-            report = sync_account(
-                market_db=db, strategies=strategies_map, signal_date=signal_date,
-                output_dir=output_dir, account_db=paper_db,
-                initial_capital=paper_capital, max_positions=paper_max_positions)
+        if mode == "push":
+            # 手动触发：直接推送 output_dir 中最新买入日的预测结果
+            entry_date, rows = load_latest_picks(output_dir)
+            print(f">>> 手动推送：{output_dir} 中买入日 {entry_date} 的预测结果"
+                  f"（{len(rows)} 条买入）")
+            report = build_report(paper_db, db) if paper else None
+            if paper and not report:
+                print(f"    （账户库 {paper_db} 暂无记录，本次消息不含账户信息）")
         else:
-            print(">>> 模拟账户同步已关闭（daily.paper=false）")
-        print()
+            # 第 1 步：增量更新行情数据，失败重试至全部成功（TASKS.md 要求）
+            end = end or datetime.now().strftime(DATE_FMT)
+            attempt = 0
+            while True:
+                attempt += 1
+                print(f">>> 第 1 步：增量更新行情数据（第 {attempt} 轮）")
+                stats = run_download(db=db, start=start, end=end,
+                                     all=_as_bool(all),
+                                     full_refresh=_as_bool(full_refresh),
+                                     sleep=float(sleep), stocks=stocks,
+                                     net_timeout=float(net_timeout))
+                print(f"    下载完成: 新增 {stats['rows']} 条 | "
+                      f"✅{stats['success']} ⏭️{stats['skip']} ❌{stats['fail']}")
+                if stats["fail"] == 0:
+                    break
+                if max_retries > 0 and attempt >= max_retries:
+                    raise SystemExit(
+                        f"重试 {attempt} 轮后仍有 {stats['fail']} 只股票下载失败，"
+                        f"中止每日任务（避免基于不完整的数据产出信号）")
+                print(f"    {stats['fail']} 只下载失败，{retry_sleep:g}s 后重试...")
+                time.sleep(retry_sleep)
+            print()
 
-    if not push:
-        print("daily.push=false，跳过推送")
-        return
-    if is_weekend(entry_date):
-        print(f"买入日 {entry_date} 为周末休市，跳过推送")
-        return
-    send_markdown(build_ops_message(entry_date, rows), webhook=webhook)
-    print(f">>> 已推送文字消息（买入日 {entry_date}，{len(rows)} 条买入）")
-    if report:
-        # 企业微信 markdown 不支持表格：持仓明细/卖出记录/账户概览渲染成
-        # 图片以 image 消息发送；PIL/字体不可用时退回纯文本 markdown
-        png = render_report_image(
-            report, os.path.join(tempfile.gettempdir(),
-                                 f"daily_report_{report['as_of']}.png"),
-            ops_rows=rows, ops_date=entry_date)
-        if png and send_report_image(png, webhook=webhook):
-            print(">>> 已推送账户报告图片（持仓明细/本周期卖出/模拟账户）")
-        else:
-            send_markdown(report_markdown(report), webhook=webhook)
-            print(">>> 图片渲染不可用，已改发纯文本账户明细")
-    print(sep)
+            # 第 2 步：策略扫描（与 forecast 同一 run_scan，口径一致）
+            signal_date, entry_date, results, stock_data = run_scan(
+                db=db, warmup=warmup, strategies=strategies, conditions=conditions,
+                date=date, max_positions=max_positions)
+            signal_ts = pd.Timestamp(signal_date)
+            print(f">>> 第 2 步：策略扫描（信号日 {signal_date} -> 买入日 "
+                  f"{entry_date}）")
+            rows = []
+            for short_name, strategy, picks in results:
+                if not picks:
+                    _explain_zero_picks(strategy, stock_data, signal_ts)
+                path = write_forecast_csv(picks, os.path.join(
+                    output_dir, f"{entry_date}-{short_name}.csv"), signal_date)
+                print(f"[{strategy.name}] {len(picks)} 只 -> {path}")
+                for t in picks:
+                    print(f"    {t.ticker} {t.name}  {int(t.buy_amount)} 股"
+                          f"  @参考 {t.buy_price:.2f}  评分 {t.score:.3f}")
+                    rows.append((t.name, t.ticker, "买入"))
+            print()
+
+            # 第 3 步：本地模拟账户同步（执行昨日挂单、检查持仓卖出、盯市快照）
+            report = None
+            if paper:
+                strategies_map = {short: strategy
+                                  for short, strategy, _ in results}
+                # 「本周期卖出」口径 = 自上次推送以来（last_push 之后）：
+                # 手动 forecast 等不推送的同步已处理掉的卖出，仍会在下次
+                # 推送中补发，不会漏出窗口
+                last_push = get_account_meta(paper_db, "last_push")
+                sold_since = ((pd.Timestamp(last_push)
+                               + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+                              if last_push else None)
+                report = sync_account(
+                    market_db=db, strategies=strategies_map,
+                    signal_date=signal_date, output_dir=output_dir,
+                    account_db=paper_db, initial_capital=paper_capital,
+                    max_positions=paper_max_positions, sold_since=sold_since)
+            else:
+                print(">>> 模拟账户同步已关闭（daily.paper=false）")
+            print()
+
+        if not push:
+            print("daily.push=false，跳过推送")
+            return
+        if is_weekend(entry_date):
+            print(f"买入日 {entry_date} 为周末休市，跳过推送")
+            return
+        # 操作表 = 本周期卖出（账户已执行，自上次推送以来）在前 + 买入在后
+        ops_rows = _sell_ops(report) + rows
+        send_markdown(build_ops_message(entry_date, ops_rows), webhook=webhook)
+        print(f">>> 已推送文字消息（买入日 {entry_date}，"
+              f"卖出 {len(ops_rows) - len(rows)} 条 / 买入 {len(rows)} 条）")
+        if report:
+            # 企业微信 markdown 不支持表格：持仓明细/卖出记录/账户概览渲染成
+            # 图片以 image 消息发送；PIL/字体不可用时退回纯文本 markdown
+            png = render_report_image(
+                report, os.path.join(tempfile.gettempdir(),
+                                     f"daily_report_{report['as_of']}.png"),
+                ops_rows=ops_rows, ops_date=entry_date)
+            if png and send_report_image(png, webhook=webhook):
+                print(">>> 已推送账户报告图片（持仓明细/本周期卖出/模拟账户）")
+            else:
+                send_markdown(report_markdown(report), webhook=webhook)
+                print(">>> 图片渲染不可用，已改发纯文本账户明细")
+        if mode == "full" and paper and report:
+            # 推送成功才记录：「本周期卖出」下次自该信号日之后起算；
+            # 推送中途失败（异常）不记录，卖出留存到下次推送补发
+            set_account_meta(paper_db, "last_push", report["as_of"])
+        print(sep)
+    finally:
+        os.close(lock_fd)
 
 
 # ----------------------------------------------------------------------

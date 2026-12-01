@@ -11,6 +11,7 @@
 
 import os
 import re
+import socket
 import sqlite3
 import time
 from datetime import datetime, timedelta
@@ -19,6 +20,9 @@ import pandas as pd
 
 DEFAULT_DB = "a_stock_daily.db"
 DEFAULT_START = "2024-01-01"
+# baostock 网络读取超时秒数：socket 无超时会对端挂死整个任务（曾致 daily
+# 下载卡死一夜），超时后抛 socket.timeout 被记为下载失败、由重试机制接管
+DEFAULT_NET_TIMEOUT = 120
 
 # 默认核心股票池（stocks 为空时生效）
 DEFAULT_STOCKS = [
@@ -56,6 +60,14 @@ GAP_FILL_DAYS = 7
 
 def _as_bool(v):
     return v if isinstance(v, bool) else str(v).lower() not in ("0", "false", "no", "")
+
+
+def set_net_timeout(seconds):
+    """设置全局 socket 默认超时并返回原值（socket.setdefaulttimeout 只影响
+    之后创建的连接，baostock login 前调用才生效）。seconds<=0 表示不超时。"""
+    prev = socket.getdefaulttimeout()
+    socket.setdefaulttimeout(float(seconds) if seconds and float(seconds) > 0 else None)
+    return prev
 
 
 # ----------------------------------------------------------------------
@@ -256,80 +268,88 @@ def format_eta(seconds):
 
 def run_download(db=DEFAULT_DB, start=DEFAULT_START, end=None,
                  all=False, full_refresh=False, sleep=0.0,
-                 stocks=None, bs=None, pool=None) -> dict:
+                 stocks=None, bs=None, pool=None,
+                 net_timeout=DEFAULT_NET_TIMEOUT) -> dict:
     """
     增量下载主流程：登录 baostock，逐只下载股票池并写入 db（每只股票
     写完即提交）。返回 {"success", "skip", "fail", "rows"} 统计。
     all/full_refresh 等布尔参数请调用方自行归一（见 _as_bool）。
     bs / pool 可由调用方传入复用（如 download 任务已登录并解析过
     股票池），否则本函数自行登录 baostock、自行解析股票池。
+    net_timeout 为 baostock 网络读取超时秒数（<=0 不超时）：调用方传入
+    已登录 bs 时其连接在 login 前须已由调用方设置超时，这里的设置只
+    兜底后续新建连接；超时抛 socket.timeout 记为该股票下载失败。
     """
     sleep = float(sleep)
     end = end or (datetime.now() - timedelta(days=1)).strftime(DATE_FMT)
     if start > end:
         raise SystemExit(f"下载起始日期 ({start}) 不能晚于结束日期 ({end})")
 
-    own_session = bs is None
-    if bs is None:
-        import baostock as bs
-        lg = bs.login()
-        if lg.error_code != "0":
-            raise SystemExit(f"Baostock 登录失败: {lg.error_msg}")
+    prev_timeout = set_net_timeout(net_timeout)
+    try:
+        own_session = bs is None
+        if bs is None:
+            import baostock as bs
+            lg = bs.login()
+            if lg.error_code != "0":
+                raise SystemExit(f"Baostock 登录失败: {lg.error_msg}")
 
-    if pool is None:
-        pool = resolve_pool(bs, end, all=all, stocks=stocks)
-    print(f"股票池: {len(pool)} 只（{'全 A 股' if all else '配置文件 stocks'}）")
-    print()
-
-    conn = init_db(db)
-    status = get_stock_status(conn)
-
-    n_sector = sync_sectors(conn, pool)
-    if n_sector:
-        conn.commit()
-        print(f"行业分类同步: {n_sector} 只股票的板块信息已更新")
+        if pool is None:
+            pool = resolve_pool(bs, end, all=all, stocks=stocks)
+        print(f"股票池: {len(pool)} 只（{'全 A 股' if all else '配置文件 stocks'}）")
         print()
 
-    success_count = skip_count = fail_count = total_rows = 0
-    t_start = time.time()
+        conn = init_db(db)
+        status = get_stock_status(conn)
 
-    for i, (code, name, sector) in enumerate(pool, 1):
-        planned = plan_range(status.get(code), start, end, full_refresh)
-        if planned is None:
-            skip_count += 1
-            print(f"[{i}/{len(pool)}] ⏭️  {code} {name}: 已最新 ({status[code][1]})")
-            continue
-        dl_start, dl_end, action = planned
+        n_sector = sync_sectors(conn, pool)
+        if n_sector:
+            conn.commit()
+            print(f"行业分类同步: {n_sector} 只股票的板块信息已更新")
+            print()
 
-        try:
-            df = fetch_stock(bs, code, dl_start, dl_end)
-            if df.empty:
+        success_count = skip_count = fail_count = total_rows = 0
+        t_start = time.time()
+
+        for i, (code, name, sector) in enumerate(pool, 1):
+            planned = plan_range(status.get(code), start, end, full_refresh)
+            if planned is None:
                 skip_count += 1
-                print(f"[{i}/{len(pool)}] ⏭️  {code} {name}: 区间内无数据")
-            else:
-                save_stock(conn, code, name, sector, df)
-                log_success(conn, code, action)
-                conn.commit()
-                success_count += 1
-                total_rows += len(df)
-                print(f"[{i}/{len(pool)}] ✅ {code} {name}: {len(df)}条 ({action} {dl_start}~{dl_end})")
-        except Exception as e:
-            fail_count += 1
-            print(f"[{i}/{len(pool)}] ❌ {code} {name}: {str(e)[:100]}")
+                print(f"[{i}/{len(pool)}] ⏭️  {code} {name}: 已最新 ({status[code][1]})")
+                continue
+            dl_start, dl_end, action = planned
 
-        if sleep > 0:
-            time.sleep(sleep)
+            try:
+                df = fetch_stock(bs, code, dl_start, dl_end)
+                if df.empty:
+                    skip_count += 1
+                    print(f"[{i}/{len(pool)}] ⏭️  {code} {name}: 区间内无数据")
+                else:
+                    save_stock(conn, code, name, sector, df)
+                    log_success(conn, code, action)
+                    conn.commit()
+                    success_count += 1
+                    total_rows += len(df)
+                    print(f"[{i}/{len(pool)}] ✅ {code} {name}: {len(df)}条 ({action} {dl_start}~{dl_end})")
+            except Exception as e:
+                fail_count += 1
+                print(f"[{i}/{len(pool)}] ❌ {code} {name}: {str(e)[:100]}")
 
-        elapsed = time.time() - t_start
-        done = success_count + skip_count + fail_count
-        remaining = elapsed / done * (len(pool) - done)
-        print(f"      已用 {format_eta(elapsed)} | 预计剩余 {format_eta(remaining)}")
+            if sleep > 0:
+                time.sleep(sleep)
 
-    if own_session:
-        bs.logout()
-    conn.close()
-    return {"success": success_count, "skip": skip_count,
-            "fail": fail_count, "rows": total_rows}
+            elapsed = time.time() - t_start
+            done = success_count + skip_count + fail_count
+            remaining = elapsed / done * (len(pool) - done)
+            print(f"      已用 {format_eta(elapsed)} | 预计剩余 {format_eta(remaining)}")
+
+        if own_session:
+            bs.logout()
+        conn.close()
+        return {"success": success_count, "skip": skip_count,
+                "fail": fail_count, "rows": total_rows}
+    finally:
+        socket.setdefaulttimeout(prev_timeout)
 
 
 def last_trade_date(db_path) -> str | None:
