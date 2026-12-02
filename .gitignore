@@ -15,3 +15,4 @@ exp/*
 # dl 训练数据与模型产物
 dl/data/
 dl/checkpoints/
+.DS_Store
