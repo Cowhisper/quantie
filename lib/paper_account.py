@@ -3,12 +3,16 @@
 quantie.py 的 forecast / daily 任务在策略扫描后调用 sync_account() 同步账户：
 
 1. 补账：自上次同步的次一交易日起，逐交易日 D 推进到信号日：
-   - 开盘：执行买入日 = D 的预测挂单（读 output_dir/{D}-{策略短名}.csv）。
-     以策略在真实数据上的重跑校验入场（数据截至信号日，末尾追加一根
-     合成K线）：开盘超出追价区间等被策略拒绝时挂单作废——与回测完全同
-     一套信号逻辑；成交价 = D 日开盘价、股数 = 策略仓位管理的计算值。
+   - 开盘：先执行已触发的待卖出（卖出信号在之前交易日收盘后触发，
+     按 D 日开盘价全仓成交——与买入同一口径「信号日收盘出信号、次日
+     开盘成交」，收盘价难以真实成交）；再执行买入日 = D 的预测挂单
+     （读 output_dir/{D}-{策略短名}.csv）。以策略在真实数据上的重跑
+     校验入场（数据截至信号日，末尾追加一根合成K线）：开盘超出追价
+     区间等被策略拒绝时挂单作废——与回测完全同一套信号逻辑；成交价 =
+     D 日开盘价、股数 = 策略仓位管理的计算值。
    - 收盘：对每只持仓（买入日 < D，A 股 T+1）重跑其策略，策略给出卖出日
-     = D 时按卖出价全仓平仓，卖出原因以策略为准。
+     = D 时挂出待卖单（pending_sell=1，记录卖出原因），次一交易日开盘
+     成交，卖出原因以策略为准。
    - 末尾的合成K线（日期 = 最后交易日+1，开盘 = 最后收盘，其余 NaN）让
      策略的「回测结束强制平仓」落在未来K线上而不污染真实 bar——真实 bar
      上的卖出信号才是要执行的。
@@ -62,7 +66,8 @@ CREATE TABLE IF NOT EXISTS trades (
     sell_amount REAL,
     sell_reason TEXT,
     status TEXT NOT NULL,          -- open / closed / cancelled
-    note TEXT                      -- 作废原因（cancelled 时）
+    note TEXT,                     -- 作废原因（cancelled 时）
+    pending_sell INTEGER NOT NULL DEFAULT 0  -- 卖出信号已触发，待次日开盘成交
 );
 CREATE TABLE IF NOT EXISTS daily (
     date TEXT PRIMARY KEY,
@@ -87,6 +92,11 @@ def init_account_db(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
     conn.executescript(_SCHEMA)
+    # 既有账户库的列迁移：pending_sell（卖出信号已触发、待次日开盘成交）
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(trades)")}
+    if "pending_sell" not in cols:
+        conn.execute("ALTER TABLE trades ADD COLUMN "
+                     "pending_sell INTEGER NOT NULL DEFAULT 0")
     conn.commit()
     return conn
 
@@ -272,13 +282,42 @@ def _process_day(conn: sqlite3.Connection, market_db: str, day: str,
                  output_dir: str, max_positions: int,
                  rerun_cache: Dict[str, List[Trade]],
                  filled: List[dict], sold: List[dict]) -> float:
-    """推进一个交易日：开盘执行当日挂单 → 收盘检查持仓卖出。返回新现金。"""
+    """推进一个交易日：开盘先执行已触发的待卖出（开盘价成交）再执行当日
+    买入挂单 → 收盘检查持仓，策略卖出信号挂待卖单（次日开盘成交）。
+    返回新现金。"""
 
     def trades_of(strategy: BaseStrategy, ticker: str) -> List[Trade]:
         if ticker not in rerun_cache:
             g = _load_ticker(market_db, ticker)
             rerun_cache[ticker] = _rerun(strategy, g) if not g.empty else []
         return rerun_cache[ticker]
+
+    # ---- 开盘：执行已触发的待卖出（卖出信号于此前收盘后触发，按今日开盘
+    # 价全仓成交——开盘价才真实可成交；先卖后买，释放现金与仓位）----
+    price_cache: Dict[str, pd.DataFrame] = {}
+    for row in _open_rows(conn):
+        if not row["pending_sell"]:
+            continue
+        g = price_cache.get(row["ticker"])
+        if g is None:
+            g = _load_ticker(market_db, row["ticker"])
+            price_cache[row["ticker"]] = g
+        open_p, _ = _bar_on(g, day)
+        if open_p is None:
+            print(f"        {row['ticker']} {row['name']} 今日无行情（停牌），"
+                  f"卖出挂单顺延")
+            continue
+        amount = row["sell_amount"] or row["buy_amount"]
+        cash += open_p * amount
+        conn.execute("""
+            UPDATE trades SET status = 'closed', sell_time = ?, sell_price = ?
+            WHERE id = ?
+        """, (day, open_p, row["id"]))
+        pnl = (open_p - (row["buy_price"] or 0.0)) * amount
+        print(f"        {row['ticker']} {row['name']} 卖出成交 {int(amount)} 股"
+              f" @ {open_p:.2f}（{row['sell_reason']}，盈亏 {pnl:+,.2f}）")
+        sold.append({"ticker": row["ticker"], "name": row["name"],
+                     "action": "卖出"})
 
     # ---- 开盘：执行买入日 = day 的挂单（按评分降序配给资金/仓位）----
     picks = _load_pending_picks(output_dir, day)
@@ -324,10 +363,14 @@ def _process_day(conn: sqlite3.Connection, market_db: str, day: str,
               f" @ {t.buy_price:.2f}（{cost:,.2f} 元）")
         filled.append({"ticker": t.ticker, "name": t.name, "action": "买入"})
 
-    # ---- 收盘：持仓卖出检查（T+1：买入日 = day 的当日不可卖）----
+    # ---- 收盘：持仓卖出检查（T+1：买入日 = day 的当日不可卖）；策略给出
+    # 卖出日 = day 时挂出待卖单（pending_sell），次一交易日开盘按开盘价成交
+    # ——收盘后才看到信号，当日收盘价难以真实成交 ----
     for row in _open_rows(conn):
         if row["buy_time"] >= day:
             continue  # 当日买入（T+1）；历史上买入的才检查
+        if row["pending_sell"]:
+            continue  # 已挂待卖单，等次日开盘成交
         strategy = strategies.get(row["strategy"])
         if strategy is None:
             print(f"        {row['ticker']} 持仓卖出检查跳过："
@@ -338,18 +381,13 @@ def _process_day(conn: sqlite3.Connection, market_db: str, day: str,
             print(f"        {row['ticker']} 警告：持仓重跑未见买入记录，保持持仓")
             continue
         if t.sell_time == day:
-            amount = t.sell_amount if t.sell_amount is not None else t.buy_amount
-            cash += (t.sell_price or 0.0) * amount
             conn.execute("""
-                UPDATE trades SET status = 'closed', sell_time = ?, sell_price = ?,
-                                  sell_amount = ?, sell_reason = ?
+                UPDATE trades SET pending_sell = 1, sell_amount = ?,
+                                  sell_reason = ?
                 WHERE id = ?
-            """, (t.sell_time, t.sell_price, t.sell_amount, t.sell_reason,
-                  row["id"]))
-            pnl = (t.sell_price - t.buy_price) * amount
-            print(f"        {t.ticker} {t.name} 卖出 {int(amount)} 股"
-                  f" @ {t.sell_price:.2f}（{t.sell_reason}，盈亏 {pnl:+,.2f}）")
-            sold.append({"ticker": t.ticker, "name": t.name, "action": "卖出"})
+            """, (t.sell_amount, t.sell_reason, row["id"]))
+            print(f"        {row['ticker']} {row['name']} 触发卖出"
+                  f"（{t.sell_reason}），次日开盘执行")
     return cash
 
 
@@ -476,8 +514,11 @@ def sync_account(market_db: str, strategies: Dict[str, BaseStrategy],
 
 
 def _holding_row(t: Trade, g: pd.DataFrame, as_of: str,
-                 sold: bool) -> Dict[str, object]:
-    """单笔持仓/卖出记录 → 交易明细行（engine server 模式同口径字段）。"""
+                 sold: bool,
+                 pending_reason: Optional[str] = None) -> Dict[str, object]:
+    """单笔持仓/卖出记录 → 交易明细行（engine server 模式同口径字段）。
+    pending_reason 非空表示卖出信号已触发、待次日开盘成交（卖出原因列
+    显示「待卖出：…」）。"""
     open_p, close_p = (None, None)
     day_ret = hold_ret = None
     if not g.empty:
@@ -507,7 +548,9 @@ def _holding_row(t: Trade, g: pd.DataFrame, as_of: str,
         "sell_amount": t.sell_amount if sold else None,
         "open_price": open_p, "close_price": close_p,
         "day_return_pct": day_ret, "holding_return_pct": hold_ret,
-        "sell_reason": t.sell_reason if sold else None,
+        "sell_reason": (t.sell_reason if sold else
+                        (f"待卖出：{pending_reason}"
+                         if pending_reason else None)),
         "buy_reason": t.buy_reason,
     }
 
@@ -516,7 +559,8 @@ def build_report(account_db: str, market_db: str, as_of: Optional[str] = None,
                  sold_since: Optional[str] = None,
                  initial_capital: Optional[float] = None) -> dict:
     """从账户库重建某日的报告（不落库）：
-    当前持仓（交易明细口径）、一段时间内卖出记录、账户统计与快照。
+    当前持仓（交易明细口径，含已触发待次日开盘卖出的「待卖出」标记）、
+    一段时间内卖出记录、待执行卖出（pending_sells）、账户统计与快照。
     as_of 缺省取账户库最近一个快照日；sold_since 缺省取 as_of 前 7 天
     （供 daily.mode=push 只推送时复用）。"""
     if not os.path.exists(account_db):
@@ -540,7 +584,7 @@ def build_report(account_db: str, market_db: str, as_of: Optional[str] = None,
     conn.close()
 
     gcache: Dict[str, pd.DataFrame] = {}
-    holdings, sold_rows = [], []
+    holdings, sold_rows, pending_sells = [], [], []
     trades: List[Trade] = []
     for row in rows:
         t = _to_trade(row)
@@ -548,8 +592,13 @@ def build_report(account_db: str, market_db: str, as_of: Optional[str] = None,
         if row["status"] == "open":
             if row["ticker"] not in gcache:
                 gcache[row["ticker"]] = _load_ticker(market_db, row["ticker"])
-            holdings.append(_holding_row(t, gcache[row["ticker"]], as_of,
-                                         sold=False))
+            pending_reason = (row["sell_reason"]
+                              if row["pending_sell"] else None)
+            h = _holding_row(t, gcache[row["ticker"]], as_of, sold=False,
+                             pending_reason=pending_reason)
+            holdings.append(h)
+            if row["pending_sell"]:
+                pending_sells.append(h)
         elif (row["status"] == "closed"
               and (sold_since is None or (t.sell_time or "") >= sold_since)):
             if row["ticker"] not in gcache:
@@ -582,6 +631,7 @@ def build_report(account_db: str, market_db: str, as_of: Optional[str] = None,
         "stats": stats,
         "holdings": holdings,
         "sold": sold_rows,
+        "pending_sells": pending_sells,
     }
 
 
@@ -609,7 +659,7 @@ def _fmt_row(h: Dict[str, object], reason_len: int = 18) -> str:
         str(h["sell_time"] or "-"),
         buy_pa, sell_pa, open_s, close_s,
         _fmt_pct(h["day_return_pct"]), _fmt_pct(h["holding_return_pct"]),
-        reason(h["sell_reason"] if h["sell_time"] else None),
+        reason(h["sell_reason"]),
         reason(h["buy_reason"]),
     ])
 

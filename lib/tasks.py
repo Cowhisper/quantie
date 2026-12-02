@@ -260,12 +260,13 @@ def build_ops_message(entry_date: str, rows) -> str:
 
 
 def _sell_ops(report) -> list:
-    """账户报告中的本周期卖出 → 操作表行 [(名称, 代码, "卖出"), ...]。
-    与图片消息「本周期卖出」同一份数据（自上次推送以来账户执行的卖出），
-    让文字消息的操作表同时覆盖买入与卖出。"""
+    """账户报告中已触发、待次日开盘执行的卖出 → 操作表行
+    [(名称, 代码, "卖出"), ...]。与买入同一口径（今日收盘出信号、次日开盘
+    操作）；已成交的卖出见图片消息「本周期卖出」明细。"""
     if not report:
         return []
-    return [(h["name"], h["ticker"], "卖出") for h in report["sold"]]
+    return [(h["name"], h["ticker"], "卖出")
+            for h in report.get("pending_sells", [])]
 
 
 def is_weekend(date_str: str) -> bool:

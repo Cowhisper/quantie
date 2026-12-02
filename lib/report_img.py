@@ -79,7 +79,7 @@ def _holding_cells(h: Dict[str, object], reason_len: int = 14) -> List[str]:
         f"{h['open_price']:.2f}" if h["open_price"] is not None else "-",
         f"{h['close_price']:.2f}" if h["close_price"] is not None else "-",
         _pct(h["day_return_pct"]), _pct(h["holding_return_pct"]),
-        reason(h["sell_reason"] if h["sell_time"] else None),
+        reason(h["sell_reason"]),
         reason(h["buy_reason"]),
     ]
 

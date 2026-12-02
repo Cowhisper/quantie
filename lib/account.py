@@ -3,9 +3,11 @@
 策略逐股独立扫描信号（lib/strategies/），不了解账户状态；本模块按交易日
 推进，把信号变成实际成交，保证：
 
-- T+1（A 股）：当日买入次一交易日起才可卖出。策略信号若把卖出日定在
-  买入日或之前（当日回转），顺延至买入日后该股票下一个有行情的交易日、
-  以当日开盘价成交；区间内已无后续行情则保留持仓至期末盯市（卖出腿作废）；
+- 次日开盘价卖出：卖出信号由信号日收盘数据确认（收盘后才知道、收盘价
+  难以真实成交），统一顺延至其后该股票第一个有行情的交易日、按当日开盘
+  价全仓成交——与买入「信号日收盘出信号、次日开盘成交」同一口径，同时
+  天然满足 A 股 T+1（执行日必晚于买入日）；区间内已无后续行情则保留
+  持仓至期末盯市（卖出腿作废）；
 - 现金不为负：买入日按买入价扣减现金，现金不足的信号整笔跳过；
 - 持仓数上限（max_positions）：卖出前空出的仓位按买入倾向评分
   （Trade.score，策略给出的"最可能赚钱"程度）降序配给当日买入信号，
@@ -34,10 +36,10 @@ def simulate_account(trades: List[Trade], stock_data: Dict[str, pd.DataFrame],
     每个交易日：先执行当日卖出（cash += 卖出价 × 卖出量，空出仓位），
     再把当日买入信号按 score 降序依次尝试成交——持仓未满且
     买入价 × 买入量 <= 剩余现金 则成交，否则跳过。
-    成交的买入按 A 股 T+1 规则校正卖出腿：卖出日早于/等于买入日的信号
-    顺延至买入日后该股票下一个有行情的交易日、按其开盘价重定价成交
-    （区间内无后续行情则作废卖出腿，持仓保留至期末盯市；校正对 Trade
-    对象整体复制，传入的信号对象不被修改）。
+    成交买入的卖出腿统一顺延重定价（见 _defer_sell_to_next_open）：
+    卖出信号日（收盘确认）之后该股票第一个有行情的交易日、按其开盘价
+    成交；区间内无后续行情则作废卖出腿，持仓保留至期末盯市（校正对
+    Trade 对象整体复制，传入的信号对象不被修改）。
     传入的 trades 列表不被修改；成交列表保持传入顺序。
     """
     start_ts, end_ts = pd.Timestamp(start_time), pd.Timestamp(end_time)
@@ -53,14 +55,16 @@ def simulate_account(trades: List[Trade], stock_data: Dict[str, pd.DataFrame],
             continue
         buys_by_day.setdefault(t.buy_time, []).append(t)
 
-    def enforce_t1(t: Trade) -> Trade:
-        """T+1 校正（见模块 docstring）：返回校正后的 Trade，不改入参。"""
-        if not t.sell_time or t.sell_time > t.buy_time:
+    def _defer_sell_to_next_open(t: Trade) -> Trade:
+        """卖出腿顺延重定价（见模块 docstring）：返回校正后的 Trade，不改入参。
+        执行日 = max(卖出信号日, 买入日) 之后该股票第一个有行情的交易日
+        （同时覆盖 T+1：卖出信号日早于/等于买入日的当日回转信号）。"""
+        if not t.sell_time:
             return t
-        buy_ts = pd.Timestamp(t.buy_time)
+        after_ts = pd.Timestamp(max(t.sell_time, t.buy_time))
         g = stock_data.get(t.ticker)
         if g is not None:
-            later = g[(g["date"] > buy_ts) & (g["date"] <= end_ts)]
+            later = g[(g["date"] > after_ts) & (g["date"] <= end_ts)]
             for row in later.itertuples():
                 open_p = float(row.open)
                 if not pd.isna(open_p):
@@ -89,7 +93,7 @@ def simulate_account(trades: List[Trade], stock_data: Dict[str, pd.DataFrame],
                 continue  # 资金/持仓不足：跳过（跳过总数在结尾按候选-成交统计）
             cash -= cost
             open_count += 1
-            t = enforce_t1(t)  # T+1：当日买入的卖出腿不可当日执行
+            t = _defer_sell_to_next_open(t)  # 卖出腿：信号日次日开盘价成交
             accepted.append(t)
             if t.sell_time:
                 sells_by_day.setdefault(t.sell_time, []).append(t)
