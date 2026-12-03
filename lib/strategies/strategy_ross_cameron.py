@@ -86,9 +86,9 @@ class RossCameronGapAndGoStrategy(BaseStrategy):
 
     扫描条件（信号日，须在回测区间内）：
     - 跳空高开 ≥ gap_min_pct（默认 4%，其公开扫描标准）且 ≤ gap_max_pct
-      （默认不设限；4~5% 温和缺口次日延续性最好，缺口过大动能透支）
+      （默认 5%：4~5% 温和缺口次日延续性最好，缺口过大动能透支）
     - 相对放量 ≥ rel_vol_min 倍 vol_window 日均量（默认 2 倍，RelativeVolumeCondition）
-    - 换手率 ≤ max_turn_pct（默认 15%）：高换手=拥挤交易，次日退潮概率大
+    - 换手率 ≤ max_turn_pct（默认 10%）：高换手=拥挤交易，次日退潮概率大
       （信号统计：turn>20% 次日止损率 26% vs turn≤3% 仅 9%）
     - 信号日涨幅 ≤ max_signal_pct（默认 9%）：不追已涨停/接近涨停的延续，
       动能透支后次日回归（涨幅 9%+ 的信号次日止损率 ~26%）
@@ -129,10 +129,10 @@ class RossCameronGapAndGoStrategy(BaseStrategy):
         "end_of_backtest": "回测区间结束，强制平仓",
     }
 
-    def __init__(self, gap_min_pct: float = 0.04, gap_max_pct: float = 1.0,
+    def __init__(self, gap_min_pct: float = 0.04, gap_max_pct: float = 0.05,
                  rel_vol_min: float = 2.0,
                  vol_window: int = 20,
-                 max_turn_pct: float = 15.0, max_signal_pct: float = 9.0,
+                 max_turn_pct: float = 10.0, max_signal_pct: float = 9.0,
                  min_close_pos: float = 0.2,
                  min_chase_pct: float = -0.03, max_chase_pct: float = 0.05,
                  stop_loss_pct: float = 0.10, trail_pct: float = 0.05,
