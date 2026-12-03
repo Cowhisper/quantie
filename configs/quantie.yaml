@@ -173,9 +173,10 @@ DlPredictStrategy:
 # 涨停延续=动能透支、收低位=全天抛压，均显著提高次日失败概率）
 RossCameronGapAndGoStrategy:
   gap_min_pct: 0.04
+  gap_max_pct: 0.05         # 跳空高开上限：4~5% 温和缺口次日延续性最好，更大缺口动能透支（分年度稳定）
   rel_vol_min: 2.0
   vol_window: 20
-  max_turn_pct: 15.0        # 信号日换手率上限(%)：高换手=拥挤交易，次日退潮
+  max_turn_pct: 10.0        # 信号日换手率上限(%)：高换手=拥挤交易，次日退潮（10~15% 区间账户级胜率/收益双低）
   max_signal_pct: 9.0       # 信号日涨幅上限(%)：不追涨停延续，动能透支
   min_close_pos: 0.2        # 信号日收盘位于当日振幅的位置下限：收低位=全天抛压
   min_chase_pct: -0.03      # 次日开盘相对信号日收盘低开下限：低开超过则动能证伪
