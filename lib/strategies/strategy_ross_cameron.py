@@ -70,7 +70,8 @@ class RossCameronGapAndGoStrategy(BaseStrategy):
     Ross Cameron "Gap and Go" 策略的日线近似版（说明文档见 docs/strategy_ross_cameron.md）。
 
     扫描条件（信号日，须在回测区间内）：
-    - 跳空高开 ≥ gap_min_pct（默认 4%，其公开扫描标准，GapUpCondition）
+    - 跳空高开 ≥ gap_min_pct（默认 4%，其公开扫描标准）且 ≤ gap_max_pct
+      （默认不设限；4~5% 温和缺口次日延续性最好，缺口过大动能透支）
     - 相对放量 ≥ rel_vol_min 倍 vol_window 日均量（默认 2 倍，RelativeVolumeCondition）
     - 换手率 ≤ max_turn_pct（默认 15%）：高换手=拥挤交易，次日退潮概率大
       （信号统计：turn>20% 次日止损率 26% vs turn≤3% 仅 9%）
@@ -113,7 +114,8 @@ class RossCameronGapAndGoStrategy(BaseStrategy):
         "end_of_backtest": "回测区间结束，强制平仓",
     }
 
-    def __init__(self, gap_min_pct: float = 0.04, rel_vol_min: float = 2.0,
+    def __init__(self, gap_min_pct: float = 0.04, gap_max_pct: float = 1.0,
+                 rel_vol_min: float = 2.0,
                  vol_window: int = 20,
                  max_turn_pct: float = 15.0, max_signal_pct: float = 9.0,
                  min_close_pos: float = 0.2,
@@ -125,6 +127,7 @@ class RossCameronGapAndGoStrategy(BaseStrategy):
                  position: Optional[BasePosition] = None) -> None:
         super().__init__()
         self.gap_min_pct = gap_min_pct
+        self.gap_max_pct = float(gap_max_pct)
         self.rel_vol_min = rel_vol_min
         self.vol_window = vol_window
         self.max_turn_pct = float(max_turn_pct)
@@ -164,6 +167,11 @@ class RossCameronGapAndGoStrategy(BaseStrategy):
         # 一字零振幅（high=low）时 close_pos 为 NaN，不满足过滤
         filters.append((f"收盘位于振幅上部≥{self.min_close_pos:g}",
                         close_pos >= self.min_close_pos))
+        # 缺口上限：温和缺口（4~6%）次日延续性最好，缺口过大动能透支、
+        # 次日退潮（分年度稳定：gap>5% 胜率两年均低于 gap≤5%）
+        gap_pct = df["open"] / df["close"].shift(1) - 1
+        filters.append((f"缺口≤{self.gap_max_pct:.0%}",
+                        gap_pct <= self.gap_max_pct))
 
         stages: List[Tuple[str, int]] = [("候选K线", len(df))]
         for cond in conditions:

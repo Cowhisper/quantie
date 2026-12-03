@@ -42,6 +42,7 @@ FixedCapitalPosition:
 # 在新口径下重新验证
 RossCameronGapAndGoStrategy:
   gap_min_pct: 0.04         # 跳空高开下限（Ross 公开扫描标准 4%）
+  gap_max_pct: 0.05         # 跳空高开上限：4~5% 温和缺口次日延续性最好，更大缺口动能透支（分年度稳定）
   rel_vol_min: 2.0          # 相对放量下限（20 日均量倍数）
   vol_window: 20            # 均量窗口
   max_turn_pct: 15.0        # 信号日换手率上限(%)：高换手=拥挤交易，次日退潮
