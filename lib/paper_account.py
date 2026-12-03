@@ -26,13 +26,20 @@ quantie.py 的 forecast / daily 任务在策略扫描后调用 sync_account() �
   所属策略短名；cancelled 的 note 记录作废原因（入场校验未过/现金不足/
   持仓已满/策略未运行）
 - daily：每个补账日的账户快照（总资产/现金/持仓市值/持仓数/盈亏统计）
-- meta：现金、本金、上次同步交易日
+- meta：现金、本金、上次同步交易日；legacy_strategies（JSON，可选）为
+  策略参数变更的过渡机制——{"cutover": "YYYY-MM-DD", "params": {"<策略短名>":
+  {旧构造参数}}}：buy_time ≤ cutover 的持仓卖出检查与挂单入场校验改用旧
+  参数重建的策略实例（conditions/position 沿用当前实例），之后的信号用
+  当前配置参数——旧策略持仓按旧口径管理至卖出为止，新参数只对 cutover
+  之后的买入日生效；旧持仓全部离场后该键即失效（留着无害，也可删除）
 """
 
 import glob
+import inspect
+import json
 import os
 import sqlite3
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -178,6 +185,47 @@ def _rerun(strategy: BaseStrategy, g: pd.DataFrame) -> List[Trade]:
     return strategy.run(g_ext, g_ext["date"].iloc[0], g_ext["date"].iloc[-1])
 
 
+def _build_legacy_resolver(conn: sqlite3.Connection,
+                           strategies: Dict[str, BaseStrategy]
+                           ) -> Callable[[str, str], Optional[BaseStrategy]]:
+    """按账户库 meta 的 legacy_strategies 构造解析器 resolve(short, buy_day)
+    -> 策略实例：buy_day ≤ cutover 且该策略存有旧参数时，用旧参数重建实例
+    （conditions/position 沿用当前实例），否则返回当前实例。策略参数变更的
+    过渡机制：旧持仓/旧挂单按旧口径重跑校验至卖出为止，新参数只对 cutover
+    之后的买入日生效。"""
+    legacy: Dict = {}
+    raw = _meta_get(conn, "legacy_strategies")
+    if raw:
+        try:
+            legacy = json.loads(raw)
+        except ValueError:
+            print("    警告：账户库 legacy_strategies 不是合法 JSON，忽略")
+    cutover = str(legacy.get("cutover", ""))
+    params_map = legacy.get("params") or {}
+    cache: Dict[str, BaseStrategy] = {}
+
+    def resolve(short: str, buy_day: str) -> Optional[BaseStrategy]:
+        base = strategies.get(short)
+        if base is None:
+            return None
+        params = params_map.get(short)
+        if not params or not cutover or buy_day > cutover:
+            return base
+        if short not in cache:
+            sig = inspect.signature(type(base).__init__)
+            kw = dict(params)
+            if "conditions" in sig.parameters:
+                kw["conditions"] = getattr(base, "conditions", None)
+            if "position" in sig.parameters:
+                kw["position"] = getattr(base, "position", None)
+            cache[short] = type(base)(**kw)
+            print(f"    策略 {short} 买入日 ≤ {cutover} 的持仓/挂单按旧参数管理"
+                  f"（legacy_strategies）")
+        return cache[short]
+
+    return resolve
+
+
 def _find_trade(trades: List[Trade], buy_time: str) -> Optional[Trade]:
     for t in trades:
         if t.buy_time == buy_time:
@@ -278,19 +326,22 @@ def _to_trade(row: sqlite3.Row) -> Trade:
 # ----------------------------------------------------------------------
 
 def _process_day(conn: sqlite3.Connection, market_db: str, day: str,
-                 cash: float, strategies: Dict[str, BaseStrategy],
-                 output_dir: str, max_positions: int,
-                 rerun_cache: Dict[str, List[Trade]],
-                 filled: List[dict], sold: List[dict]) -> float:
+                 cash: float, output_dir: str, max_positions: int,
+                 rerun_cache: Dict[Tuple[int, str], List[Trade]],
+                 filled: List[dict], sold: List[dict],
+                 resolve: Callable[[str, str], Optional[BaseStrategy]]) -> float:
     """推进一个交易日：开盘先执行已触发的待卖出（开盘价成交）再执行当日
     买入挂单 → 收盘检查持仓，策略卖出信号挂待卖单（次日开盘成交）。
+    resolve(short, buy_day) 返回该笔买入应按哪套策略参数重跑（策略参数
+    变更过渡期内旧持仓/旧挂单用旧参数，见 _build_legacy_resolver）。
     返回新现金。"""
 
     def trades_of(strategy: BaseStrategy, ticker: str) -> List[Trade]:
-        if ticker not in rerun_cache:
+        key = (id(strategy), ticker)
+        if key not in rerun_cache:
             g = _load_ticker(market_db, ticker)
-            rerun_cache[ticker] = _rerun(strategy, g) if not g.empty else []
-        return rerun_cache[ticker]
+            rerun_cache[key] = _rerun(strategy, g) if not g.empty else []
+        return rerun_cache[key]
 
     # ---- 开盘：执行已触发的待卖出（卖出信号于此前收盘后触发，按今日开盘
     # 价全仓成交——开盘价才真实可成交；先卖后买，释放现金与仓位）----
@@ -325,7 +376,7 @@ def _process_day(conn: sqlite3.Connection, market_db: str, day: str,
         print(f"    [{day}] 开盘：{len(picks)} 条挂单待执行")
     cands: List[Tuple[float, Trade, str]] = []
     for short, ticker, name, score, ref_price, shares in picks:
-        strategy = strategies.get(short)
+        strategy = resolve(short, day)
         if strategy is None:
             print(f"        {ticker} 取消：策略 {short} 本次未运行，无法校验入场")
             _insert_trade(conn, short or "?", Trade(ticker=ticker, name=name,
@@ -340,7 +391,9 @@ def _process_day(conn: sqlite3.Connection, market_db: str, day: str,
                           buy_time=day, buy_price=ref_price, buy_amount=shares,
                           score=score), "cancelled", "入场校验未过")
             continue
-        cands.append((t.score or score or 0.0, t, short))
+        # 排序评分以预测 CSV 为准（扫描当时的口径）：策略参数变更后重跑的
+        # t.score 会按新公式漂移，CSV 评分才是当次推送的排序依据
+        cands.append((score if score is not None else (t.score or 0.0), t, short))
     cands.sort(key=lambda x: (-x[0], x[1].ticker))
 
     open_count = conn.execute(
@@ -371,7 +424,7 @@ def _process_day(conn: sqlite3.Connection, market_db: str, day: str,
             continue  # 当日买入（T+1）；历史上买入的才检查
         if row["pending_sell"]:
             continue  # 已挂待卖单，等次日开盘成交
-        strategy = strategies.get(row["strategy"])
+        strategy = resolve(row["strategy"], row["buy_time"])
         if strategy is None:
             print(f"        {row['ticker']} 持仓卖出检查跳过："
                   f"策略 {row['strategy']} 本次未运行")
@@ -455,6 +508,8 @@ def sync_account(market_db: str, strategies: Dict[str, BaseStrategy],
     """把账户补账到信号日并返回报告（结构见 build_report）。
 
     strategies = {策略短名: 策略实例}（与本次扫描同一批实例，保证参数/条件一致）。
+    账户库 meta 的 legacy_strategies（可选）指定参数变更过渡：buy_time ≤
+    cutover 的持仓与挂单改用旧参数重建的实例重跑（见 _build_legacy_resolver）。
     首次同步不回溯历史：只处理信号日当天（仍会执行信号日的挂单，即昨日
     预测）；其后每天增量推进。跳过报告里可看到被取消的挂单及原因。
     sold_since 为报告「本周期卖出」的起始日（含）：daily 任务传入自上次
@@ -485,15 +540,15 @@ def sync_account(market_db: str, strategies: Dict[str, BaseStrategy],
     print(f">>> 模拟账户同步（{account_db}，本金 "
           f"{initial_capital:,.2f}）：补账 {days[0]} ~ {days[-1]}"
           f"（{len(days)} 个交易日）")
+    resolve = _build_legacy_resolver(conn, strategies)
     gcache: Dict[str, pd.DataFrame] = {}
     filled: List[dict] = []
     sold: List[dict] = []
     last_snap: Optional[Dict[str, float]] = None
     for day in days:
-        rerun_cache: Dict[str, List[Trade]] = {}
-        cash = _process_day(conn, market_db, day, cash, strategies,
-                            output_dir, max_positions, rerun_cache,
-                            filled, sold)
+        rerun_cache: Dict[Tuple[int, str], List[Trade]] = {}
+        cash = _process_day(conn, market_db, day, cash, output_dir,
+                            max_positions, rerun_cache, filled, sold, resolve)
         last_snap = _write_snapshot(conn, market_db, day, cash,
                                     initial_capital, gcache)
         _meta_set(conn, "last_sync", day)
