@@ -30,38 +30,53 @@ from .base import BaseStrategy
 
 
 def _gap_win(gap_pct: float) -> float:
-    """缺口幅度 -> 信号统计标定的分桶胜率（全过滤条件后的全量信号回测）。"""
-    if gap_pct <= 0.06:
-        return 0.465
-    if gap_pct <= 0.09:
-        return 0.404
-    if gap_pct <= 0.15:
-        return 0.417
-    return 0.417
+    """缺口幅度 -> 信号统计标定的分桶胜率（新卖出语义 + gap/turn 过滤后的信号池）。"""
+    if gap_pct <= 0.045:
+        return 0.454
+    return 0.496
 
 
 def _rv_win(rel_vol: float) -> float:
-    """相对放量倍数 -> 分桶胜率：2~3 倍温和放量最好，爆量最差。"""
+    """相对放量倍数 -> 分桶胜率：2~2.5 倍温和放量显著最好。"""
+    if rel_vol <= 2.5:
+        return 0.534
     if rel_vol <= 3.0:
-        return 0.458
+        return 0.431
     if rel_vol <= 5.0:
-        return 0.440
-    if rel_vol <= 10.0:
-        return 0.454
-    return 0.400
+        return 0.452
+    return 0.447
 
 
 def _price_win(price: float) -> float:
     """信号日收盘价 -> 分桶胜率：低价小盘最好（其原方法论 $1-20 低价股偏好）。"""
     if price < 5.0:
-        return 0.490
+        return 0.525
     if price < 10.0:
-        return 0.441
+        return 0.449
     if price < 20.0:
-        return 0.461
+        return 0.489
     if price < 50.0:
-        return 0.439
-    return 0.413
+        return 0.456
+    return 0.456
+
+
+def _close_pos_win(close_pos: float) -> float:
+    """信号日收盘位置（(close−low)/(high−low)）-> 分桶胜率：收在振幅 80% 以上
+    （缺口全天守住、尾盘仍强）胜率显著最高，分年度稳定（2025: 69% / 2026: 62%）。"""
+    if close_pos <= 0.4:
+        return 0.434
+    if close_pos <= 0.8:
+        return 0.451
+    return 0.654
+
+
+def _sig_pct_win(sig_pct: float) -> float:
+    """信号日涨幅 -> 分桶胜率：4~9% 的强信号日最好，≤4% 的弱缺口日最差。"""
+    if sig_pct <= 0.02:
+        return 0.418
+    if sig_pct <= 0.04:
+        return 0.400
+    return 0.521
 
 
 @register()
@@ -241,16 +256,21 @@ class RossCameronGapAndGoStrategy(BaseStrategy):
                     continue
 
                 # 买入倾向评分（docs/strategy_ross_cameron.md##买入倾向排序）：缺口 /
-                # 相对放量 / 股价三个特征的分桶胜率映射等权平均（标定自 turn/涨幅
-                # 过滤后的全量信号统计，以胜率为目标）——温和缺口 + 温和放量 + 低价
-                # 优先；旧公式（缺口 × 放量）与收益零/负相关，已废弃。
-                # 账户层按评分配资金/仓位
+                # 相对放量 / 股价 / 收盘位置 / 信号日涨幅五个特征的分桶胜率映射等权
+                # 平均（标定自新卖出语义 + gap/turn 过滤后的信号池，以胜率为目标）——
+                # 温和放量 + 低价 + 收盘守住振幅上部 + 强信号日优先；旧公式（缺口 ×
+                # 放量）与收益零/负相关，已废弃。账户层按评分配资金/仓位
                 prev_close = float(close.iloc[i - 1]) if i > 0 else 0.0
                 gap_pct = (float(open_.iloc[i]) / prev_close - 1) if prev_close else 0.0
                 rv = rel_volume.iloc[i]
                 rv_v = float(rv) if not pd.isna(rv) else 0.0
+                sig_low_v = float(low.iloc[i])
+                bar_range = float(df["high"].iloc[i]) - sig_low_v
+                close_pos = (float(price) - sig_low_v) / bar_range if bar_range > 0 else 0.0
+                sig_pct = (float(price) / prev_close - 1) if prev_close else 0.0
                 score = (_gap_win(gap_pct) + _rv_win(rv_v)
-                         + _price_win(float(price))) / 3.0
+                         + _price_win(float(price)) + _close_pos_win(close_pos)
+                         + _sig_pct_win(sig_pct)) / 5.0
 
                 trades.append(Trade(
                     ticker=ticker,
