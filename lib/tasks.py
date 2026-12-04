@@ -167,7 +167,7 @@ def forecast_task(db=DEFAULT_DB, download=True, start=DEFAULT_START, end=None,
     """明日买入预测入口（配置段 forecast）。
     db/start/end/all/full_refresh/sleep/stocks 为增量下载参数（语义与
     download 一致；end 默认为今天，盘后运行可取到当日行情）；warmup 为
-    指标预热天数；strategies 为要预测的策略短名（ma/ross/rsi2/jlaw）；
+    指标预热交易日数（rsi2/jlaw 的 MA200 需要 ≥250，不足会恒 0 信号）；strategies 为要预测的策略短名（ma/ross/rsi2/jlaw）；
     conditions 为每个策略附加的市场过滤条件（类名 -> 自动绑定同名配置段）；
     output_dir 为 CSV 输出目录；date 为预测买入日（默认信号日的下一个
     交易日，经 baostock 交易日历计算），即 CSV

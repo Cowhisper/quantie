@@ -7,8 +7,10 @@ T 日窗口向量化（sliding_window_view），一次性批量过模型，得�
 交易规则（信号统一收盘确认、次日开盘成交，避免前视偏差）：
 - 买入：模型预测次日为涨 / 大涨 / 近乎涨停，且看涨概率 (P涨+P大涨+P近乎涨停)
   不低于 min_bull_prob，次日开盘买入，评分 = 看涨概率
-- 卖出：持仓期间模型预测转跌（跌 / 大跌 / 近乎跌停）次日开盘卖出；
-  或持有满 hold_days 个交易日；回测区间结束 / 数据末尾强制平仓
+- 卖出：持仓期间每日收盘用最新预测（窗口截至当日、预测次日）判断，预测转跌
+  （跌 / 大跌 / 近乎跌停）则卖出腿上报「信号日 + 当日收盘价」（不用于成交），由账户层
+  （lib/account.py）统一顺延至次日开盘价成交；或持有满 hold_days 个交易日；
+  回测区间结束 / 数据末尾强制平仓
 - 卖出全仓；买入量按固定本金仓位计算；买入信号受 conditions 市场过滤约束
 """
 
@@ -237,29 +239,26 @@ class DlPredictStrategy(BaseStrategy):
                 if j <= entry_pos:
                     continue  # 买入当日不可卖出（T+1）
                 trade = trades[-1]
-                # 持仓期间每日收盘用最新预测判断次日：转跌卖出 / 持有满 N 日时间退出
+                # 卖出条件：当日收盘用最新预测（窗口截至当日、预测次日）判断——
+                # 转跌 / 持有满 N 日时间退出，当日收盘确认（卖出腿为信号日 +
+                # 当日收盘价，不用于成交，账户层顺延至次日开盘价成交，见
+                # lib/account.py）；回测区间结束 / 最后一条数据按当日收盘强制平仓
                 sell_reason = None
-                k = real_map.get(j - 1)
+                k = real_map.get(j)
                 if (k is not None and k >= seq_len - 1
                         and int(pred_cls[k - (seq_len - 1)]) in _BEAR_CLASSES):
                     sell_reason = self.SELL_REASONS["model_bearish"]
                 elif j - entry_pos >= self.hold_days:
                     sell_reason = self.SELL_REASONS["hold_days"]
+                elif date >= end_ts or j == len(df) - 1:
+                    sell_reason = self.SELL_REASONS["end_of_backtest"]
 
                 if sell_reason is not None:
-                    if j + 1 < len(df) and dates.iloc[j + 1] <= end_ts:
-                        trade.sell_time = dates.iloc[j + 1].strftime("%Y-%m-%d")
-                        trade.sell_amount = self.position.sell_amount(trade.buy_amount)
-                        trade.sell_price = float(open_.iloc[j + 1])
-                        trade.sell_reason = sell_reason
-                        position_open = False
-                        continue
-                    sell_reason = self.SELL_REASONS["end_of_backtest"]
-                if date >= end_ts or j == len(df) - 1:
                     trade.sell_time = date.strftime("%Y-%m-%d")
+                    # 卖出量：全仓卖出
                     trade.sell_amount = self.position.sell_amount(trade.buy_amount)
                     trade.sell_price = float(close.iloc[j])
-                    trade.sell_reason = sell_reason or self.SELL_REASONS["end_of_backtest"]
+                    trade.sell_reason = sell_reason
                     position_open = False
 
         return trades

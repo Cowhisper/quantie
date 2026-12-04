@@ -344,7 +344,7 @@ class JLawMultipleEdgeStrategy(BaseStrategy):
             t_entry = min(max((vol_mult - 1.0) / 2.0, 0.0), 1.0)
         high_250 = float(ind["high_250"].iloc[i])
         t_high = (min(max(float(close.iloc[i]) / high_250, 0.0), 1.0)
-                  if high_250 else 0.0)
+                  if high_250 == high_250 and high_250 else 0.0)  # 排除 NaN/0
         ma_slow = float(ind["ma_slow"].iloc[i])
         t_trend = (min(max((float(close.iloc[i]) / ma_slow - 1.0) / 0.5, 0.0), 1.0)
                    if ma_slow else 0.0)
@@ -430,8 +430,8 @@ class JLawMultipleEdgeStrategy(BaseStrategy):
                 trade = trades[-1]
 
                 # 卖出条件（docs/strategy_jlaw.md##卖出）：按优先级依次检查，
-                # 当日收盘确认后次日开盘卖出（无未来函数；回测区间末无次日数据
-                # 则按当日收盘强制平仓）
+                # 当日收盘确认（卖出腿为信号日 + 当日收盘价，不用于成交，账户层
+                # 顺延至次日开盘价成交，见 lib/account.py）；回测区间结束按当日收盘强制平仓
                 sell_reason = None
                 if price < stop_price:
                     sell_reason = self.SELL_REASONS["stop_loss"]
@@ -441,24 +441,15 @@ class JLawMultipleEdgeStrategy(BaseStrategy):
                     sell_reason = self.SELL_REASONS["take_profit"]
                 elif hold_days >= self.max_hold_days:
                     sell_reason = self.SELL_REASONS["time_stop"]
+                elif date >= end_ts or i == len(df) - 1:
+                    sell_reason = self.SELL_REASONS["end_of_backtest"]
 
                 if sell_reason is not None:
-                    if i + 1 < len(df) and dates.iloc[i + 1] <= end_ts:
-                        trade.sell_time = dates.iloc[i + 1].strftime("%Y-%m-%d")
-                        # 卖出量（docs/strategy_jlaw.md##卖出）：全仓卖出
-                        trade.sell_amount = self.position.sell_amount(trade.buy_amount)
-                        trade.sell_price = float(open_.iloc[i + 1])
-                        trade.sell_reason = sell_reason
-                        position_open = False
-                        continue
-                    sell_reason = self.SELL_REASONS["end_of_backtest"]
-                if date >= end_ts or i == len(df) - 1:
-                    # 回测区间结束 / 最后一条数据：按当日收盘强制平仓
                     trade.sell_time = date.strftime("%Y-%m-%d")
                     # 卖出量（docs/strategy_jlaw.md##卖出）：全仓卖出
                     trade.sell_amount = self.position.sell_amount(trade.buy_amount)
                     trade.sell_price = float(price)
-                    trade.sell_reason = sell_reason or self.SELL_REASONS["end_of_backtest"]
+                    trade.sell_reason = sell_reason
                     position_open = False
 
         return trades

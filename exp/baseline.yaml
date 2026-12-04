@@ -9,7 +9,7 @@ engine:
   end: "2026-12-02"             # 回测结束日期（必填；库中最新交易日）
   output: exp/strategy_report.html  # serve=false 时生成的静态报告路径
   trades_xlsx: exp/trades.xlsx      # 成交交易 Excel 路径（每策略一个 sheet，每笔交易一行；空=不导出）
-  warmup: 250                   # 指标预热天数（与全库其他策略口径一致取 250）
+  warmup: 250                   # 指标预热交易日数（覆盖 rsi2/jlaw 的 MA200/250 日高点）
   serve: false                  # true=启动 Web 服务（Vue 交互报告）；false=只生成静态 HTML
   host: "127.0.0.1"
   port: 8000

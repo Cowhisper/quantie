@@ -1,7 +1,8 @@
 """示例策略：均线金叉买入，死叉 / 止损 / 区间结束卖出。
 
 信号统一由收盘数据确认、次日开盘成交：金叉 / 死叉 / 止损都在信号日收盘
-判定，回测假设次日开盘前完成决策，以次日开盘价买入 / 卖出——避免
+判定，以次日开盘价买入；卖出腿上报「信号日 + 当日收盘价」（不用于成交），由账户层
+（lib/account.py）统一顺延至信号日次一交易日开盘价成交——避免
 "用当日收盘算出的信号按当日收盘价成交"的前视偏差（A 股 T+1 下买入当日
 也不可卖出）。
 """
@@ -126,31 +127,23 @@ class MovingAverageCrossStrategy(BaseStrategy):
                 if i <= entry_i:
                     continue  # 买入当日不可卖出（T+1），自次日起检查卖出
                 trade = trades[-1]
-                # 卖出条件（docs/strategy_mac.md##卖出）：死叉 / 止损，当日收盘确认后
-                # 次日开盘卖出；信号日之后无交易数据则按当日收盘强制平仓
+                # 卖出条件（docs/strategy_mac.md##卖出）：死叉 / 止损，当日收盘确认
+                # （卖出腿为信号日 + 当日收盘价，不用于成交，账户层顺延至次日
+                # 开盘价成交，见 lib/account.py）；回测区间结束 / 最后一条数据按当日收盘强制平仓
                 sell_reason = None
                 if bool(death_cross.iloc[i]):
                     sell_reason = self.SELL_REASONS["death_cross"]
                 elif price < trade.buy_price * (1 - self.stop_loss_pct):
                     sell_reason = self.SELL_REASONS["stop_loss"]
+                elif date >= end_ts or i == len(df) - 1:
+                    sell_reason = self.SELL_REASONS["end_of_backtest"]
 
                 if sell_reason is not None:
-                    if i + 1 < len(df) and dates.iloc[i + 1] <= end_ts:
-                        trade.sell_time = dates.iloc[i + 1].strftime("%Y-%m-%d")
-                        # 卖出量（docs/strategy_mac.md##卖出）：全仓卖出
-                        trade.sell_amount = self.position.sell_amount(trade.buy_amount)
-                        trade.sell_price = float(open_.iloc[i + 1])
-                        trade.sell_reason = sell_reason
-                        position_open = False
-                        continue
-                    sell_reason = self.SELL_REASONS["end_of_backtest"]
-                if date >= end_ts or i == len(df) - 1:
-                    # 回测区间结束 / 最后一条数据：按当日收盘强制平仓
                     trade.sell_time = date.strftime("%Y-%m-%d")
                     # 卖出量（docs/strategy_mac.md##卖出）：全仓卖出
                     trade.sell_amount = self.position.sell_amount(trade.buy_amount)
                     trade.sell_price = float(price)
-                    trade.sell_reason = sell_reason or self.SELL_REASONS["end_of_backtest"]
+                    trade.sell_reason = sell_reason
                     position_open = False
 
         return trades

@@ -6,13 +6,15 @@ quantie.py 的 forecast / daily 任务在策略扫描后调用 sync_account() �
    - 开盘：先执行已触发的待卖出（卖出信号在之前交易日收盘后触发，
      按 D 日开盘价全仓成交——与买入同一口径「信号日收盘出信号、次日
      开盘成交」，收盘价难以真实成交）；再执行买入日 = D 的预测挂单
-     （读 output_dir/{D}-{策略短名}.csv）。以策略在真实数据上的重跑
-     校验入场（数据截至信号日，末尾追加一根合成K线）：开盘超出追价
-     区间等被策略拒绝时挂单作废——与回测完全同一套信号逻辑；成交价 =
-     D 日开盘价、股数 = 策略仓位管理的计算值。
+     （读 output_dir/{D}-{策略短名}.csv）。买入日须有真实K线（停牌日
+     无行情直接作废，防止重跑末尾的合成K线以信号日收盘价虚假成交）；
+     以策略在真实数据上的重跑校验入场（数据截至信号日，末尾追加一根
+     合成K线）：开盘超出追价区间等被策略拒绝时挂单作废——与回测完全
+     同一套信号逻辑；成交价 = D 日开盘价、股数 = 策略仓位管理的计算值。
    - 收盘：对每只持仓（买入日 < D，A 股 T+1）重跑其策略，策略给出卖出日
-     = D 时挂出待卖单（pending_sell=1，记录卖出原因），次一交易日开盘
-     成交，卖出原因以策略为准。
+     = D 时挂出待卖单（pending_sell=1，记录卖出原因；卖出数量 = 账户
+     实际持仓，全仓卖出，不取重跑重算的股数），次一交易日开盘成交，
+     卖出原因以策略为准。
    - 末尾的合成K线（日期 = 最后交易日+1，开盘 = 最后收盘，其余 NaN）让
      策略的「回测结束强制平仓」落在未来K线上而不污染真实 bar——真实 bar
      上的卖出信号才是要执行的。
@@ -383,6 +385,20 @@ def _process_day(conn: sqlite3.Connection, market_db: str, day: str,
                           buy_time=day, buy_price=ref_price, buy_amount=shares,
                           score=score), "cancelled", "策略未运行")
             continue
+        # 买入日须有真实K线：停牌股的重跑末尾合成K线（日期 = 最后交易日+1）
+        # 可能恰好落在买入日、以信号日收盘价虚假成交（sentinel 泄漏），
+        # 故先校验当日真实行情存在
+        g = price_cache.get(ticker)
+        if g is None:
+            g = _load_ticker(market_db, ticker)
+            price_cache[ticker] = g
+        open_p, _ = _bar_on(g, day)
+        if open_p is None or pd.isna(open_p):
+            print(f"        {ticker} {name} 取消：买入日停牌无行情")
+            _insert_trade(conn, short, Trade(ticker=ticker, name=name,
+                          buy_time=day, buy_price=ref_price, buy_amount=shares,
+                          score=score), "cancelled", "买入日停牌无行情")
+            continue
         t = _find_trade(trades_of(strategy, ticker), day)
         if t is None:
             print(f"        {ticker} 取消：策略重扫未给出入场"
@@ -434,11 +450,14 @@ def _process_day(conn: sqlite3.Connection, market_db: str, day: str,
             print(f"        {row['ticker']} 警告：持仓重跑未见买入记录，保持持仓")
             continue
         if t.sell_time == day:
+            # 卖出数量 = 账户实际持仓（全仓卖出）：重跑的 t.sell_amount 是按
+            # 当前仓位参数重算的股数，仓位配置变更或前复权价漂移后会与实际
+            # 持仓不符（现金回笼错误），重跑只提供卖出决策与原因
             conn.execute("""
                 UPDATE trades SET pending_sell = 1, sell_amount = ?,
                                   sell_reason = ?
                 WHERE id = ?
-            """, (t.sell_amount, t.sell_reason, row["id"]))
+            """, (row["buy_amount"], t.sell_reason, row["id"]))
             print(f"        {row['ticker']} {row['name']} 触发卖出"
                   f"（{t.sell_reason}），次日开盘执行")
     return cash

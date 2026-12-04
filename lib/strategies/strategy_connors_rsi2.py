@@ -264,8 +264,8 @@ class ConnorsRSI2ReversionStrategy(BaseStrategy):
                 trade = trades[-1]
 
                 # 卖出条件（docs/strategy_connors_rsi2.md##卖出）：按优先级依次检查，
-                # 当日收盘确认后次日开盘卖出（无未来函数；回测区间末无次日数据则
-                # 按当日收盘强制平仓）
+                # 当日收盘确认（卖出腿为信号日 + 当日收盘价，不用于成交，账户层
+                # 顺延至次日开盘价成交，见 lib/account.py）；回测区间结束按当日收盘强制平仓
                 sell_reason = None
                 if price < trade.buy_price * (1 - self.stop_loss_pct):
                     sell_reason = self.SELL_REASONS["stop_loss"]
@@ -273,24 +273,15 @@ class ConnorsRSI2ReversionStrategy(BaseStrategy):
                     sell_reason = self.SELL_REASONS["ma_exit"]
                 elif hold_days >= self.max_hold_days:
                     sell_reason = self.SELL_REASONS["time_stop"]
+                elif date >= end_ts or i == len(df) - 1:
+                    sell_reason = self.SELL_REASONS["end_of_backtest"]
 
                 if sell_reason is not None:
-                    if i + 1 < len(df) and df["date"].iloc[i + 1] <= end_ts:
-                        trade.sell_time = df["date"].iloc[i + 1].strftime("%Y-%m-%d")
-                        # 卖出量（docs/strategy_connors_rsi2.md##卖出）：全仓卖出
-                        trade.sell_amount = self.position.sell_amount(trade.buy_amount)
-                        trade.sell_price = float(open_.iloc[i + 1])
-                        trade.sell_reason = sell_reason
-                        position_open = False
-                        continue
-                    sell_reason = self.SELL_REASONS["end_of_backtest"]
-                if date >= end_ts or i == len(df) - 1:
-                    # 回测区间结束 / 最后一条数据：按当日收盘强制平仓
                     trade.sell_time = date.strftime("%Y-%m-%d")
                     # 卖出量（docs/strategy_connors_rsi2.md##卖出）：全仓卖出
                     trade.sell_amount = self.position.sell_amount(trade.buy_amount)
                     trade.sell_price = float(price)
-                    trade.sell_reason = sell_reason or self.SELL_REASONS["end_of_backtest"]
+                    trade.sell_reason = sell_reason
                     position_open = False
 
         return trades

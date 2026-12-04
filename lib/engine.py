@@ -93,13 +93,25 @@ def build_strategies(strategy_names: List[str],
 def load_data(db_path: str, start_time: str, end_time: str,
               warmup_days: int = 120,
               limit: int = 0) -> pd.DataFrame:
-    """从 SQLite 加载日线数据，附带 start_time 之前的历史数据用于指标预热。"""
+    """从 SQLite 加载日线数据，附带 start_time 之前的历史数据用于指标预热。
+    warmup_days 为交易日数：取 start 之前第 warmup_days 个交易日为加载起点
+    （库中不足则从最早日期加载），保证 MA200 等长窗口指标在回测起点即有值。"""
     if not os.path.exists(db_path):
         raise FileNotFoundError(f"数据库不存在: {db_path}")
 
-    load_start = (pd.Timestamp(start_time) - pd.Timedelta(days=warmup_days)).strftime("%Y-%m-%d")
-
     conn = sqlite3.connect(db_path)
+    warmup_days = int(warmup_days)
+    load_start = start_time
+    if warmup_days > 0:
+        row = conn.execute(
+            "SELECT DISTINCT date FROM stock_daily WHERE date < ? "
+            "ORDER BY date DESC LIMIT 1 OFFSET ?",
+            (start_time, warmup_days - 1)).fetchone()
+        if row is None:  # 库中不足 warmup_days 个交易日：从最早日期加载
+            row = conn.execute("SELECT MIN(date) FROM stock_daily").fetchone()
+        if row and row[0]:
+            load_start = row[0]
+
     df = pd.read_sql(
         "SELECT * FROM stock_daily WHERE date >= ? AND date <= ? ORDER BY ticker, date",
         conn, params=(load_start, end_time),
@@ -200,14 +212,17 @@ def account_total_pnl(trades: List[Trade], stock_data: Dict[str, pd.DataFrame],
 def compute_equity(trades: List[Trade], stock_data: Dict[str, pd.DataFrame],
                    start_time, end_time) -> Dict[str, list]:
     """
-    账户盈亏曲线（等额定仓、逐日盯市）：浮盈按持仓期每日收盘价结算，
-    卖出日按实际卖出价计入已实现盈亏。返回日线、月末权益与月度盈亏。
+    账户累计盈亏曲线（逐日盯市）：持仓期每日按收盘价计浮动盈亏（停牌日
+    沿用最近收盘价），卖出日起按实际卖出价累计已实现盈亏并保持；期末
+    未平仓持仓盯市至窗口末——末值与 overview 总收益额 / 总资产曲线同
+    口径。返回日线、月末累计盈亏与月度盈亏（首月盈亏 = 首月期末累计，
+    相对起点 0）。
     """
     start_ts, end_ts = pd.Timestamp(start_time), pd.Timestamp(end_time)
-    closed = [t for t in trades if t.return_pct is not None]
+    dated = [t for t in trades if t.buy_time]
     all_dates = sorted({d for df in stock_data.values() for d in df["date"]
                         if start_ts <= d <= end_ts})
-    if not closed or not all_dates:
+    if not dated or not all_dates:
         return {"daily": [], "monthly": [], "monthly_pnl": []}
 
     dates_ns = np.array(all_dates, dtype="datetime64[ns]")
@@ -219,23 +234,33 @@ def compute_equity(trades: List[Trade], stock_data: Dict[str, pd.DataFrame],
         if ticker not in close_cache:
             df = stock_data[ticker]
             price_map = dict(zip(df["date"], df["close"]))
-            close_cache[ticker] = np.array(
-                [price_map.get(d, np.nan) for d in all_dates], dtype=float)
+            arr = np.array([price_map.get(d, np.nan) for d in all_dates],
+                           dtype=float)
+            # 停牌日前向填充最近收盘价，避免浮盈在停牌日归零
+            close_cache[ticker] = pd.Series(arr).ffill().to_numpy()
         return close_cache[ticker]
 
-    for t in closed:
+    for t in dated:
         arr = close_arr(t.ticker)
         i0 = int(np.searchsorted(dates_ns, np.datetime64(pd.Timestamp(t.buy_time))))
-        i1 = int(np.searchsorted(dates_ns, np.datetime64(pd.Timestamp(t.sell_time))))
         i0 = min(max(i0, 0), n - 1)
-        i1 = min(max(i1, 0), n - 1)
-        if i1 < i0:
-            continue
-        # 买入日（含）至卖出日前一日：持仓盯市浮盈
-        seg = arr[i0:i1]
-        equity[i0:i1] += np.where(np.isnan(seg), 0.0, (seg - t.buy_price) * t.buy_amount)
-        # 卖出日：按实际卖出价计入已实现盈亏
-        equity[i1] += (t.sell_price - t.buy_price) * t.sell_amount
+        if t.sell_time:
+            i1 = int(np.searchsorted(dates_ns, np.datetime64(pd.Timestamp(t.sell_time))))
+            i1 = min(max(i1, 0), n - 1)
+            if i1 < i0:
+                continue
+            # 买入日（含）至卖出日前一日：持仓盯市浮盈
+            seg = arr[i0:i1]
+            equity[i0:i1] += np.where(np.isnan(seg), 0.0,
+                                      (seg - t.buy_price) * t.buy_amount)
+            # 卖出日（含）起：已实现盈亏累计保持
+            equity[i1:] += ((t.sell_price - t.buy_price)
+                            * (t.sell_amount or t.buy_amount))
+        else:
+            # 期末未平仓：浮盈盯市至窗口末
+            seg = arr[i0:]
+            equity[i0:] += np.where(np.isnan(seg), 0.0,
+                                    (seg - t.buy_price) * t.buy_amount)
 
     daily = [[d.strftime("%Y-%m-%d"), round(float(v), 2)]
              for d, v in zip(all_dates, equity)]
@@ -243,8 +268,12 @@ def compute_equity(trades: List[Trade], stock_data: Dict[str, pd.DataFrame],
     monthly = series.resample("ME").last()
     monthly_list = [[d.strftime("%Y-%m"), round(float(v), 2)]
                     for d, v in monthly.items()]
+    # 月度盈亏 = 月末累计盈亏的环比；首月无上月，取首月期末累计（相对 0）
+    monthly_diff = monthly.diff()
+    if len(monthly_diff):
+        monthly_diff.iloc[0] = monthly.iloc[0]
     monthly_pnl = [[d.strftime("%Y-%m"), round(float(v), 2)]
-                   for d, v in monthly.diff().items() if not np.isnan(v)]
+                   for d, v in monthly_diff.items() if not np.isnan(v)]
     return {"daily": daily, "monthly": monthly_list, "monthly_pnl": monthly_pnl}
 
 
